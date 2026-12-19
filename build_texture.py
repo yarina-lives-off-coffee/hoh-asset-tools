@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import tifffile
 from PIL import Image
 
 from inspect_texture import (
@@ -23,6 +24,19 @@ CHANNEL_PATTERN = re.compile(
 )
 
 EXPECTED_DTYPE = np.dtype(np.uint8)
+
+SUPPORTED_TIFF_EXTENSIONS = {".tif", ".tiff"}
+
+TIFF_BYTE_ORDER = "<"
+TIFF_PHOTOMETRIC = "RGB"
+TIFF_PLANAR_CONFIGURATION = "CONTIG"
+TIFF_COMPRESSION = "NONE"
+
+TIFF_ALPHA_SAMPLE = 2
+TIFF_MATERIAL_SAMPLE = 0
+
+MAX_MATERIAL_CHANNELS = 8
+MAX_TEXTURE_CHANNELS = RGBA_CHANNELS + MAX_MATERIAL_CHANNELS
 
 
 def validate_source_directory(
@@ -569,6 +583,347 @@ def print_build_summary(
     )
 
 
+def validate_output_file(
+            destination: Path,
+            overwrite: bool = False,
+    ) -> Path:
+        destination = destination.expanduser().resolve()
+
+        if destination.suffix.lower() not in SUPPORTED_TIFF_EXTENSIONS:
+            raise ValueError(
+                "Output file must use a .tif or .tiff extension."
+            )
+
+        if destination.exists():
+            if not destination.is_file():
+                raise ValueError(
+                    f"Output path is not a file: {destination}"
+                )
+
+            if not overwrite:
+                raise FileExistsError(
+                    f"Output file already exists: {destination}"
+                )
+
+        destination.parent.mkdir(
+            parents=True,
+            exist_ok=True,
+        )
+
+        return destination
+
+
+def get_output_file(
+            class_name: str,
+    ) -> Path:
+        if re.fullmatch(r"[a-z0-9_-]+", class_name) is None:
+            raise ValueError(
+                "Character class contains invalid filename characters."
+            )
+
+        default_destination = (
+                OUTPUT_DIR / f"{class_name}_rebuilt.tif"
+        )
+
+        print("\nOUTPUT CONFIGURATION")
+        print(f"Default output: {default_destination}")
+
+        user_input = (
+            input("Enter output TIFF path [Enter for default]: ")
+            .strip()
+            .strip('"')
+            .strip("'")
+        )
+
+        if user_input:
+            return Path(user_input).expanduser().resolve()
+
+        return default_destination
+
+
+def get_extra_samples(
+            channel_count: int,
+    ) -> tuple[int, ...]:
+        if channel_count < RGBA_CHANNELS:
+            raise ValueError(
+                "TIFF texture must contain at least four channels."
+            )
+
+        if channel_count > MAX_TEXTURE_CHANNELS:
+            raise ValueError(
+                f"Texture contains {channel_count} channels; "
+                f"maximum supported is {MAX_TEXTURE_CHANNELS}."
+            )
+
+        material_count = channel_count - RGBA_CHANNELS
+
+        return (
+            TIFF_ALPHA_SAMPLE,
+            *([TIFF_MATERIAL_SAMPLE] * material_count),
+        )
+
+
+def create_tiff_metadata(
+            texture: np.ndarray,
+    ) -> dict[str, Any]:
+        validate_texture_array(texture)
+
+        height, _, channel_count = texture.shape
+
+        return {
+            "photometric": TIFF_PHOTOMETRIC,
+            "planarconfig": TIFF_PLANAR_CONFIGURATION,
+            "compression": TIFF_COMPRESSION,
+            "extrasamples": get_extra_samples(channel_count),
+            "bitspersample": 8,
+            "byteorder": TIFF_BYTE_ORDER,
+            "rowsperstrip": height,
+            "bigtiff": False,
+            "metadata": None,
+            "resolution": (1, 1),
+            "resolutionunit": "NONE",
+            "software": "HOH Asset Tools",
+        }
+
+
+def verify_written_texture(
+            destination: Path,
+            original_texture: np.ndarray,
+    ) -> dict[str, Any]:
+        validate_texture_array(original_texture)
+
+        with tifffile.TiffFile(destination) as tif:
+            page = tif.pages[0]
+
+            if not isinstance(page, tifffile.TiffPage):
+                raise TypeError(
+                    "Expected a TIFF page during export verification."
+                )
+
+            reconstructed = page.asarray()
+
+            expected_extra_samples = get_extra_samples(
+                original_texture.shape[2]
+            )
+
+            actual_extra_samples = tuple(
+                int(sample)
+                for sample in page.extrasamples
+            )
+
+            metadata_checks = {
+                "width_matches": (
+                        page.imagewidth == original_texture.shape[1]
+                ),
+                "height_matches": (
+                        page.imagelength == original_texture.shape[0]
+                ),
+                "samples_per_pixel_matches": (
+                        page.samplesperpixel == original_texture.shape[2]
+                ),
+                "bits_per_sample_matches": (
+                        page.bitspersample == 8
+                ),
+                "photometric_matches": (
+                        int(page.photometric) == 2
+                ),
+                "planar_configuration_matches": (
+                        int(page.planarconfig) == 1
+                ),
+                "compression_matches": (
+                        int(page.compression) == 1
+                ),
+                "extra_samples_match": (
+                        actual_extra_samples == expected_extra_samples
+                ),
+                "byte_order_matches": (
+                        tif.byteorder == TIFF_BYTE_ORDER
+                ),
+                "rows_per_strip_matches": (
+                        page.rowsperstrip == original_texture.shape[0]
+                ),
+                "classic_tiff": not tif.is_bigtiff,
+                "axes_match": page.axes == "YXS",
+            }
+
+        shape_matches = (
+                reconstructed.shape == original_texture.shape
+        )
+
+        dtype_matches = (
+                reconstructed.dtype == original_texture.dtype
+        )
+
+        pixels_match = bool(
+            np.array_equal(
+                original_texture,
+                reconstructed,
+            )
+        )
+
+        differing_samples: int | None = None
+        differing_pixels: int | None = None
+
+        if shape_matches:
+            differences = (
+                    original_texture != reconstructed
+            )
+
+            differing_samples = int(
+                np.count_nonzero(differences)
+            )
+
+            differing_pixels = int(
+                np.count_nonzero(
+                    np.any(differences, axis=-1)
+                )
+            )
+
+        metadata_matches = all(
+            metadata_checks.values()
+        )
+
+        verified = (
+                shape_matches
+                and dtype_matches
+                and pixels_match
+                and metadata_matches
+        )
+
+        return {
+            "destination": str(destination),
+            "file_size_bytes": destination.stat().st_size,
+            "original_shape": list(original_texture.shape),
+            "reconstructed_shape": list(reconstructed.shape),
+            "original_dtype": str(original_texture.dtype),
+            "reconstructed_dtype": str(reconstructed.dtype),
+            "shape_matches": shape_matches,
+            "dtype_matches": dtype_matches,
+            "pixels_match": pixels_match,
+            "differing_samples": differing_samples,
+            "differing_pixels": differing_pixels,
+            "metadata_matches": metadata_matches,
+            "metadata_checks": metadata_checks,
+            "verified": verified,
+        }
+
+
+def write_texture(
+            texture: np.ndarray,
+            destination: Path,
+            overwrite: bool = False,
+    ) -> dict[str, Any]:
+        validate_texture_array(texture)
+
+        texture = np.ascontiguousarray(texture)
+
+        metadata = create_tiff_metadata(texture)
+
+        destination = validate_output_file(
+            destination,
+            overwrite=overwrite,
+        )
+
+        file_mode = "wb" if overwrite else "xb"
+
+        with destination.open(file_mode) as output_file:
+            try:
+                tifffile.imwrite(
+                    output_file,
+                    texture,
+                    **metadata,
+                )
+
+            except (OSError, ValueError, TypeError):
+                output_file.close()
+                destination.unlink(missing_ok=True)
+                raise
+
+        verification = verify_written_texture(
+            destination,
+            texture,
+        )
+
+        if not verification["verified"]:
+            raise ValueError(
+                "TIFF was written but failed export verification. "
+                f"Inspect the generated file: {destination}"
+            )
+
+        return verification
+
+
+def print_export_summary(
+            verification: dict[str, Any],
+    ) -> None:
+        print("\n" + "=" * 72)
+        print("HOH ASSET TOOLS - TIFF EXPORT")
+        print("=" * 72)
+
+        print(
+            f"Output file:        "
+            f"{verification['destination']}"
+        )
+        print(
+            f"File size:          "
+            f"{verification['file_size_bytes']} bytes"
+        )
+        print(
+            f"Original shape:     "
+            f"{verification['original_shape']}"
+        )
+        print(
+            f"Exported shape:     "
+            f"{verification['reconstructed_shape']}"
+        )
+        print(
+            f"Original dtype:     "
+            f"{verification['original_dtype']}"
+        )
+        print(
+            f"Exported dtype:     "
+            f"{verification['reconstructed_dtype']}"
+        )
+
+        print("\nPIXEL VERIFICATION")
+
+        print(
+            f"Shape matches:      "
+            f"{verification['shape_matches']}"
+        )
+        print(
+            f"Data type matches:  "
+            f"{verification['dtype_matches']}"
+        )
+        print(
+            f"Pixels match:       "
+            f"{verification['pixels_match']}"
+        )
+        print(
+            f"Differing samples:  "
+            f"{verification['differing_samples']}"
+        )
+        print(
+            f"Differing pixels:   "
+            f"{verification['differing_pixels']}"
+        )
+
+        print("\nTIFF METADATA VERIFICATION")
+
+        for name, passed in verification["metadata_checks"].items():
+            status = "PASS" if passed else "FAIL"
+
+            print(f"[{status}] {name}")
+
+        status = (
+            "PASS"
+            if verification["verified"]
+            else "FAIL"
+        )
+
+        print(f"\nOverall export status: {status}")
+
+
 def main() -> None:
     print("=" * 72)
     print("HOH ASSET TOOLS - TEXTURE BUILDER")
@@ -668,7 +1023,40 @@ def main() -> None:
             return
 
         print("\nTexture array successfully reconstructed.")
-        print("TIFF export will be implemented in stage 2.")
+
+        if report["validation"]["overall_status"] == "WARNING":
+            proceed = input(
+                "\nContinue export despite warnings? [y/n]: "
+            ).strip().lower()
+
+            if proceed not in {"y", "yes"}:
+                print("\nExport cancelled.")
+                return
+
+        destination = get_output_file(class_name)
+
+        overwrite = False
+
+        if destination.exists():
+            choice = input(
+                "\nOutput file already exists. Overwrite? [y/n]: "
+            ).strip().lower()
+
+            if choice not in {"y", "yes"}:
+                print("\nExport cancelled.")
+                return
+
+            overwrite = True
+
+        verification = write_texture(
+            texture,
+            destination,
+            overwrite=overwrite,
+        )
+
+        print_export_summary(verification)
+
+        print("\nTIFF texture successfully exported.")
 
     except (OSError, ValueError, TypeError) as error:
         print(f"\n[ERROR] Build failed: {error}")
