@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import io
+import os
 import re
+import struct
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +42,20 @@ TIFF_MATERIAL_SAMPLE = 0
 
 MAX_MATERIAL_CHANNELS = 8
 MAX_TEXTURE_CHANNELS = RGBA_CHANNELS + MAX_MATERIAL_CHANNELS
+
+TIFF_HEADER_SIZE = 8
+TIFF_MAGIC_NUMBER = 42
+BIGTIFF_MAGIC_NUMBER = 43
+
+TIFF_IFD_ENTRY_SIZE = 12
+
+TIFF_LITTLE_ENDIAN = b"II"
+TIFF_BIG_ENDIAN = b"MM"
+
+TIFF_COMPRESSION_NONE = 1
+TIFF_PHOTOMETRIC_RGB = 2
+TIFF_PLANAR_CONTIG = 1
+TIFF_SAMPLE_FORMAT_UINT = 1
 
 
 def validate_source_directory(
@@ -924,6 +943,1127 @@ def print_export_summary(
         print(f"\nOverall export status: {status}")
 
 
+def get_reference_file() -> Path:
+    user_input = (
+        input("\nEnter reference TIFF path: ")
+        .strip()
+        .strip('"')
+        .strip("'")
+    )
+
+    if not user_input:
+        raise ValueError(
+            "Reference TIFF path cannot be empty."
+        )
+
+    source = Path(user_input).expanduser().resolve()
+
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"Reference TIFF does not exist: {source}"
+        )
+
+    if source.suffix.lower() not in SUPPORTED_TIFF_EXTENSIONS:
+        raise ValueError(
+            "Reference file must use a TIFF extension."
+        )
+
+    return source
+
+
+def read_reference_bytes(
+    source: Path,
+) -> bytes:
+    source = source.expanduser().resolve()
+
+    if not source.is_file():
+        raise FileNotFoundError(
+            f"Reference file does not exist: {source}"
+        )
+
+    data = source.read_bytes()
+
+    if len(data) < TIFF_HEADER_SIZE:
+        raise ValueError(
+            "Reference file is too small to contain "
+            "a valid TIFF header."
+        )
+
+    return data
+
+
+def detect_byte_order(
+    data: bytes,
+) -> str:
+    signature = data[:2]
+
+    if signature == TIFF_LITTLE_ENDIAN:
+        return "<"
+
+    if signature == TIFF_BIG_ENDIAN:
+        return ">"
+
+    raise ValueError(
+        f"Invalid TIFF byte-order signature: {signature!r}"
+    )
+
+
+def parse_tiff_header(
+    data: bytes,
+) -> dict[str, Any]:
+    if len(data) < TIFF_HEADER_SIZE:
+        raise ValueError(
+            "Incomplete TIFF header."
+        )
+
+    byte_order = detect_byte_order(data)
+
+    magic_number = struct.unpack_from(
+        f"{byte_order}H",
+        data,
+        2,
+    )[0]
+
+    if magic_number == BIGTIFF_MAGIC_NUMBER:
+        raise ValueError(
+            "BigTIFF templates are not supported."
+        )
+
+    if magic_number != TIFF_MAGIC_NUMBER:
+        raise ValueError(
+            f"Invalid TIFF magic number: {magic_number}"
+        )
+
+    first_ifd_offset = struct.unpack_from(
+        f"{byte_order}I",
+        data,
+        4,
+    )[0]
+
+    if not (
+        TIFF_HEADER_SIZE
+        <= first_ifd_offset
+        <= len(data) - 2
+    ):
+        raise ValueError(
+            f"Invalid first IFD offset: {first_ifd_offset}"
+        )
+
+    return {
+        "byte_order": byte_order,
+        "magic_number": magic_number,
+        "first_ifd_offset": first_ifd_offset,
+        "header_size": TIFF_HEADER_SIZE,
+        "is_bigtiff": False,
+    }
+
+
+def analyze_ifd(
+    data: bytes,
+    header: dict[str, Any],
+) -> dict[str, Any]:
+    byte_order = header["byte_order"]
+    ifd_offset = header["first_ifd_offset"]
+
+    entry_count = struct.unpack_from(
+        f"{byte_order}H",
+        data,
+        ifd_offset,
+    )[0]
+
+    entries_offset = ifd_offset + 2
+
+    next_ifd_position = (
+        entries_offset
+        + entry_count * TIFF_IFD_ENTRY_SIZE
+    )
+
+    if next_ifd_position + 4 > len(data):
+        raise ValueError(
+            "IFD structure extends beyond the file boundary."
+        )
+
+    entries: list[dict[str, Any]] = []
+
+    for index in range(entry_count):
+        entry_offset = (
+            entries_offset
+            + index * TIFF_IFD_ENTRY_SIZE
+        )
+
+        tag, field_type, count, value_or_offset = (
+            struct.unpack_from(
+                f"{byte_order}HHII",
+                data,
+                entry_offset,
+            )
+        )
+
+        entries.append({
+            "index": index,
+            "tag": tag,
+            "field_type": field_type,
+            "count": count,
+            "value_or_offset": value_or_offset,
+            "entry_offset": entry_offset,
+        })
+
+    next_ifd_offset = struct.unpack_from(
+        f"{byte_order}I",
+        data,
+        next_ifd_position,
+    )[0]
+
+    if next_ifd_offset == 0:
+        next_ifd_status = "END_OF_CHAIN"
+
+    elif next_ifd_offset == len(data):
+        next_ifd_status = "EOF_POINTER"
+
+    elif (
+        TIFF_HEADER_SIZE
+        <= next_ifd_offset
+        <= len(data) - 2
+    ):
+        next_ifd_status = "ADDITIONAL_IFD"
+
+    else:
+        next_ifd_status = "INVALID_OFFSET"
+
+    return {
+        "ifd_offset": ifd_offset,
+        "entry_count": entry_count,
+        "entries": entries,
+        "next_ifd_offset": next_ifd_offset,
+        "next_ifd_position": next_ifd_position,
+        "next_ifd_status": next_ifd_status,
+        "ifd_end_offset": next_ifd_position + 4,
+    }
+
+
+def read_reference_metadata(
+    data: bytes,
+) -> dict[str, Any]:
+    with tifffile.TiffFile(io.BytesIO(data)) as tif:
+        page = tif.pages[0]
+
+        if not isinstance(page, tifffile.TiffPage):
+            raise TypeError(
+                "Expected a TIFF page in reference texture."
+            )
+
+        return {
+            "width": int(page.imagewidth),
+            "height": int(page.imagelength),
+            "shape": list(page.shape),
+            "axes": page.axes,
+            "dtype": str(page.dtype),
+            "samples_per_pixel": int(
+                page.samplesperpixel
+            ),
+            "bits_per_sample": page.bitspersample,
+            "compression": int(page.compression),
+            "photometric": int(page.photometric),
+            "planar_configuration": int(
+                page.planarconfig
+            ),
+            "sample_format": int(page.sampleformat),
+            "extra_samples": [
+                int(sample)
+                for sample in page.extrasamples
+            ],
+            "rows_per_strip": page.rowsperstrip,
+            "data_offsets": [
+                int(offset)
+                for offset in page.dataoffsets
+            ],
+            "data_byte_counts": [
+                int(count)
+                for count in page.databytecounts
+            ],
+            "is_tiled": bool(page.is_tiled),
+            "byte_order": tif.byteorder,
+            "is_bigtiff": tif.is_bigtiff,
+            "description": page.description,
+        }
+
+
+def get_strip_layout(
+    metadata: dict[str, Any],
+) -> list[dict[str, int]]:
+    offsets = metadata["data_offsets"]
+    byte_counts = metadata["data_byte_counts"]
+
+    if len(offsets) != len(byte_counts):
+        raise ValueError(
+            "Strip offset and byte-count collections "
+            "have different lengths."
+        )
+
+    if not offsets:
+        raise ValueError(
+            "Reference texture contains no pixel strips."
+        )
+
+    return [
+        {
+            "index": index,
+            "offset": offset,
+            "byte_count": byte_count,
+            "end_offset": offset + byte_count,
+        }
+        for index, (offset, byte_count) in enumerate(
+            zip(offsets, byte_counts, strict=True)
+        )
+    ]
+
+
+def validate_strip_layout(
+    strips: list[dict[str, int]],
+    file_size: int,
+    expected_payload_size: int,
+) -> None:
+    if len(strips) != 1:
+        raise ValueError(
+            "Template reconstruction currently supports "
+            "exactly one pixel strip."
+        )
+
+    strip = strips[0]
+
+    if strip["offset"] < TIFF_HEADER_SIZE:
+        raise ValueError(
+            "Pixel strip overlaps the TIFF header."
+        )
+
+    if strip["byte_count"] <= 0:
+        raise ValueError(
+            "Pixel strip has an invalid byte count."
+        )
+
+    if strip["end_offset"] > file_size:
+        raise ValueError(
+            "Pixel strip extends beyond the file boundary."
+        )
+
+    if strip["byte_count"] != expected_payload_size:
+        raise ValueError(
+            "Pixel strip byte count does not match "
+            "the expected raw texture size."
+        )
+
+
+def analyze_binary_layout(
+    data: bytes,
+    header: dict[str, Any],
+    ifd: dict[str, Any],
+    metadata: dict[str, Any],
+) -> dict[str, Any]:
+    strips = get_strip_layout(metadata)
+
+    expected_payload_size = (
+        metadata["width"]
+        * metadata["height"]
+        * metadata["samples_per_pixel"]
+    )
+
+    validate_strip_layout(
+        strips,
+        len(data),
+        expected_payload_size,
+    )
+
+    strip = strips[0]
+
+    pixel_offset = strip["offset"]
+    pixel_end_offset = strip["end_offset"]
+
+    if (
+        header["first_ifd_offset"] < pixel_end_offset
+        and ifd["ifd_end_offset"] > pixel_offset
+    ):
+        raise ValueError(
+            "Pixel payload overlaps the IFD structure."
+        )
+
+    return {
+        "file_size_bytes": len(data),
+        "header_size": header["header_size"],
+        "ifd_offset": header["first_ifd_offset"],
+        "strip_count": len(strips),
+        "strips": strips,
+        "pixel_offset": pixel_offset,
+        "pixel_end_offset": pixel_end_offset,
+        "pixel_byte_count": strip["byte_count"],
+        "prefix_size": pixel_offset,
+        "suffix_size": len(data) - pixel_end_offset,
+        "structural_bytes": (
+            len(data) - strip["byte_count"]
+        ),
+    }
+
+
+def validate_reference_texture(
+    metadata: dict[str, Any],
+    ifd: dict[str, Any],
+) -> None:
+    if metadata["is_bigtiff"]:
+        raise ValueError(
+            "BigTIFF templates are not supported."
+        )
+
+    if metadata["is_tiled"]:
+        raise ValueError(
+            "Tiled TIFF templates are not supported."
+        )
+
+    if metadata["dtype"] != "uint8":
+        raise ValueError(
+            "Reference texture must use uint8 data."
+        )
+
+    if metadata["bits_per_sample"] != 8:
+        raise ValueError(
+            "Reference texture must use 8-bit samples."
+        )
+
+    if metadata["sample_format"] != TIFF_SAMPLE_FORMAT_UINT:
+        raise ValueError(
+            "Reference texture must use unsigned integer samples."
+        )
+
+    if metadata["compression"] != TIFF_COMPRESSION_NONE:
+        raise ValueError(
+            "Compressed TIFF templates are not supported."
+        )
+
+    if metadata["photometric"] != TIFF_PHOTOMETRIC_RGB:
+        raise ValueError(
+            "Reference texture must use RGB photometric interpretation."
+        )
+
+    if (
+        metadata["planar_configuration"]
+        != TIFF_PLANAR_CONTIG
+    ):
+        raise ValueError(
+            "Reference texture must use contiguous channel storage."
+        )
+
+    if metadata["axes"] != "YXS":
+        raise ValueError(
+            "Reference texture must use YXS layout."
+        )
+
+    if metadata["rows_per_strip"] != metadata["height"]:
+        raise ValueError(
+            "Reference texture must store the entire image "
+            "in one strip."
+        )
+
+    expected_extra_samples = get_extra_samples(
+        metadata["samples_per_pixel"]
+    )
+
+    if tuple(metadata["extra_samples"]) != expected_extra_samples:
+        raise ValueError(
+            "Reference texture has incompatible extra samples."
+        )
+
+    if ifd["next_ifd_status"] not in {
+        "END_OF_CHAIN",
+        "EOF_POINTER",
+    }:
+        raise ValueError(
+            "Reference texture contains an unsupported "
+            "next IFD pointer."
+        )
+
+
+def validate_template_compatibility(
+    texture: np.ndarray,
+    metadata: dict[str, Any],
+) -> None:
+    validate_texture_array(texture)
+
+    expected_shape = (
+        metadata["height"],
+        metadata["width"],
+        metadata["samples_per_pixel"],
+    )
+
+    if texture.shape != expected_shape:
+        raise ValueError(
+            "Texture is incompatible with reference template. "
+            f"Expected {expected_shape}, "
+            f"received {texture.shape}."
+        )
+
+    if str(texture.dtype) != metadata["dtype"]:
+        raise ValueError(
+            "Texture and reference data types do not match."
+        )
+
+
+def validate_payload_size(
+    payload: bytes,
+    layout: dict[str, Any],
+) -> None:
+    expected_size = layout["pixel_byte_count"]
+
+    if len(payload) != expected_size:
+        raise ValueError(
+            "Invalid pixel payload size. "
+            f"Expected {expected_size} bytes, "
+            f"received {len(payload)} bytes."
+        )
+
+
+def validate_source_destination(
+    source: Path,
+    destination: Path,
+) -> None:
+    source = source.expanduser().resolve()
+    destination = destination.expanduser().resolve()
+
+    if source == destination:
+        raise ValueError(
+            "Destination cannot overwrite the original template."
+        )
+
+    if destination.exists() and source.samefile(destination):
+        raise ValueError(
+            "Destination refers to the original template file."
+        )
+
+
+def serialize_pixel_data(
+    texture: np.ndarray,
+) -> bytes:
+    validate_texture_array(texture)
+
+    contiguous = np.ascontiguousarray(texture)
+
+    return contiguous.tobytes(order="C")
+
+
+def extract_pixel_payload(
+    data: bytes,
+    layout: dict[str, Any],
+) -> bytes:
+    start = layout["pixel_offset"]
+    end = layout["pixel_end_offset"]
+
+    if not 0 <= start <= end <= len(data):
+        raise ValueError(
+            "Invalid pixel payload boundaries."
+        )
+
+    payload = data[start:end]
+
+    validate_payload_size(payload, layout)
+
+    return payload
+
+
+def replace_pixel_payload(
+    reference_data: bytes,
+    payload: bytes,
+    layout: dict[str, Any],
+) -> bytes:
+    validate_payload_size(payload, layout)
+
+    start = layout["pixel_offset"]
+    end = layout["pixel_end_offset"]
+
+    if not 0 <= start <= end <= len(reference_data):
+        raise ValueError(
+            "Invalid pixel replacement boundaries."
+        )
+
+    rebuilt = (
+        reference_data[:start]
+        + payload
+        + reference_data[end:]
+    )
+
+    if len(rebuilt) != len(reference_data):
+        raise ValueError(
+            "Reconstructed file size differs from reference."
+        )
+
+    return rebuilt
+
+
+def rebuild_binary_texture(
+    reference_data: bytes,
+    texture: np.ndarray,
+    layout: dict[str, Any],
+) -> bytes:
+    payload = serialize_pixel_data(texture)
+
+    return replace_pixel_payload(
+        reference_data,
+        payload,
+        layout,
+    )
+
+
+
+def atomic_write_bytes(
+    destination: Path,
+    data: bytes,
+    overwrite: bool = False,
+) -> Path:
+    destination = validate_output_file(
+        destination,
+        overwrite=overwrite,
+    )
+
+    temporary_path: Path | None = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=destination.parent,
+            prefix=f".{destination.stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+
+            temporary_file.write(data)
+            temporary_file.flush()
+
+            os.fsync(temporary_file.fileno())
+
+        if temporary_path is None:
+            raise OSError(
+                "Temporary output file was not created."
+            )
+
+        if overwrite:
+            os.replace(
+                temporary_path,
+                destination,
+            )
+
+        else:
+            os.link(
+                temporary_path,
+                destination,
+            )
+
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+    return destination
+
+
+
+def calculate_sha256(
+    data: bytes,
+) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def calculate_file_checksum(
+    source: Path,
+) -> str:
+    checksum = hashlib.sha256()
+
+    with source.open("rb") as file:
+        while chunk := file.read(65536):
+            checksum.update(chunk)
+
+    return checksum.hexdigest()
+
+
+def calculate_pixel_checksum(
+    texture: np.ndarray,
+) -> str:
+    return calculate_sha256(
+        serialize_pixel_data(texture)
+    )
+
+
+def compare_binary_files(
+    original: bytes,
+    reconstructed: bytes,
+) -> dict[str, Any]:
+    original_checksum = calculate_sha256(original)
+    rebuilt_checksum = calculate_sha256(reconstructed)
+
+    size_matches = len(original) == len(reconstructed)
+
+    differing_bytes = sum(
+        first != second
+        for first, second in zip(
+            original,
+            reconstructed,
+            strict=False,
+        )
+    )
+
+    differing_bytes += abs(
+        len(original) - len(reconstructed)
+    )
+
+    return {
+        "original_size": len(original),
+        "reconstructed_size": len(reconstructed),
+        "size_matches": size_matches,
+        "original_sha256": original_checksum,
+        "reconstructed_sha256": rebuilt_checksum,
+        "checksum_matches": (
+            original_checksum == rebuilt_checksum
+        ),
+        "binary_identical": original == reconstructed,
+        "differing_bytes": differing_bytes,
+    }
+
+
+def compare_pixel_payloads(
+    original: bytes,
+    reconstructed: bytes,
+    layout: dict[str, Any],
+) -> dict[str, Any]:
+    original_payload = extract_pixel_payload(
+        original,
+        layout,
+    )
+
+    reconstructed_payload = extract_pixel_payload(
+        reconstructed,
+        layout,
+    )
+
+    return compare_binary_files(
+        original_payload,
+        reconstructed_payload,
+    )
+
+
+def verify_structure_preservation(
+    original: bytes,
+    reconstructed: bytes,
+    layout: dict[str, Any],
+) -> dict[str, Any]:
+    start = layout["pixel_offset"]
+    end = layout["pixel_end_offset"]
+
+    original_prefix = original[:start]
+    rebuilt_prefix = reconstructed[:start]
+
+    original_suffix = original[end:]
+    rebuilt_suffix = reconstructed[end:]
+
+    prefix_matches = original_prefix == rebuilt_prefix
+    suffix_matches = original_suffix == rebuilt_suffix
+
+    size_matches = len(original) == len(reconstructed)
+
+    return {
+        "prefix_matches": prefix_matches,
+        "suffix_matches": suffix_matches,
+        "size_matches": size_matches,
+        "prefix_size": len(original_prefix),
+        "suffix_size": len(original_suffix),
+        "structural_bytes": (
+            len(original_prefix) + len(original_suffix)
+        ),
+        "structure_preserved": (
+            prefix_matches
+            and suffix_matches
+            and size_matches
+        ),
+    }
+
+
+def verify_template_texture(
+    reference_data: bytes,
+    reconstructed_data: bytes,
+    texture: np.ndarray,
+    layout: dict[str, Any],
+) -> dict[str, Any]:
+    binary_comparison = compare_binary_files(
+        reference_data,
+        reconstructed_data,
+    )
+
+    payload_comparison = compare_pixel_payloads(
+        reference_data,
+        reconstructed_data,
+        layout,
+    )
+
+    structure = verify_structure_preservation(
+        reference_data,
+        reconstructed_data,
+        layout,
+    )
+
+    expected_payload = serialize_pixel_data(texture)
+
+    actual_payload = extract_pixel_payload(
+        reconstructed_data,
+        layout,
+    )
+
+    payload_matches_input = (
+        expected_payload == actual_payload
+    )
+
+    with tifffile.TiffFile(
+        io.BytesIO(reconstructed_data)
+    ) as tif:
+        page = tif.pages[0]
+        exported_texture = page.asarray()
+
+    shape_matches = (
+        texture.shape == exported_texture.shape
+    )
+
+    dtype_matches = (
+        texture.dtype == exported_texture.dtype
+    )
+
+    pixels_match = bool(
+        np.array_equal(
+            texture,
+            exported_texture,
+        )
+    )
+
+    differing_samples: int | None = None
+    differing_pixels: int | None = None
+
+    if shape_matches:
+        differences = texture != exported_texture
+
+        differing_samples = int(
+            np.count_nonzero(differences)
+        )
+
+        differing_pixels = int(
+            np.count_nonzero(
+                np.any(differences, axis=-1)
+            )
+        )
+
+    original_metadata = read_reference_metadata(
+        reference_data
+    )
+
+    rebuilt_metadata = read_reference_metadata(
+        reconstructed_data
+    )
+
+    metadata_matches = (
+        original_metadata == rebuilt_metadata
+    )
+
+    verified = (
+        structure["structure_preserved"]
+        and payload_matches_input
+        and shape_matches
+        and dtype_matches
+        and pixels_match
+        and metadata_matches
+    )
+
+    return {
+        "binary_comparison": binary_comparison,
+        "payload_comparison": payload_comparison,
+        "structure_verification": structure,
+        "payload_matches_input": payload_matches_input,
+        "shape_matches": shape_matches,
+        "dtype_matches": dtype_matches,
+        "pixels_match": pixels_match,
+        "differing_samples": differing_samples,
+        "differing_pixels": differing_pixels,
+        "metadata_matches": metadata_matches,
+        "input_pixel_sha256": calculate_pixel_checksum(
+            texture
+        ),
+        "exported_pixel_sha256": calculate_sha256(
+            actual_payload
+        ),
+        "verified": verified,
+    }
+
+
+def write_template_texture(
+    texture: np.ndarray,
+    reference: Path,
+    destination: Path,
+    overwrite: bool = False,
+) -> dict[str, Any]:
+    reference = reference.expanduser().resolve()
+    destination = destination.expanduser().resolve()
+
+    validate_source_destination(
+        reference,
+        destination,
+    )
+
+    reference_data = read_reference_bytes(reference)
+
+    reference_checksum_before = calculate_sha256(
+        reference_data
+    )
+
+    header = parse_tiff_header(reference_data)
+
+    ifd = analyze_ifd(
+        reference_data,
+        header,
+    )
+
+    metadata = read_reference_metadata(
+        reference_data
+    )
+
+    validate_reference_texture(
+        metadata,
+        ifd,
+    )
+
+    validate_template_compatibility(
+        texture,
+        metadata,
+    )
+
+    layout = analyze_binary_layout(
+        reference_data,
+        header,
+        ifd,
+        metadata,
+    )
+
+    original_payload = extract_pixel_payload(
+        reference_data,
+        layout,
+    )
+
+    with tifffile.TiffFile(
+        io.BytesIO(reference_data)
+    ) as tif:
+        reference_texture = tif.pages[0].asarray()
+
+    if original_payload != serialize_pixel_data(
+        reference_texture
+    ):
+        raise ValueError(
+            "Reference raw payload does not match "
+            "the decoded TIFF pixel data."
+        )
+
+    reconstructed_data = rebuild_binary_texture(
+        reference_data,
+        texture,
+        layout,
+    )
+
+    verification = verify_template_texture(
+        reference_data,
+        reconstructed_data,
+        texture,
+        layout,
+    )
+
+    if not verification["verified"]:
+        raise ValueError(
+            "Binary reconstruction failed verification."
+        )
+
+    destination = atomic_write_bytes(
+        destination,
+        reconstructed_data,
+        overwrite=overwrite,
+    )
+
+    written_data = destination.read_bytes()
+
+    if written_data != reconstructed_data:
+        raise ValueError(
+            "Written file differs from verified binary data."
+        )
+
+    reference_checksum_after = calculate_file_checksum(
+        reference
+    )
+
+    reference_unchanged = (
+        reference_checksum_before
+        == reference_checksum_after
+    )
+
+    if not reference_unchanged:
+        raise ValueError(
+            "Reference file changed during reconstruction."
+        )
+
+    return {
+        "reference": str(reference),
+        "destination": str(destination),
+        "reference_header": header,
+        "reference_ifd": ifd,
+        "reference_metadata": metadata,
+        "binary_layout": layout,
+        "reference_sha256_before": (
+            reference_checksum_before
+        ),
+        "reference_sha256_after": (
+            reference_checksum_after
+        ),
+        "reference_unchanged": reference_unchanged,
+        "output_sha256": calculate_sha256(written_data),
+        "verification": verification,
+        "verified": True,
+    }
+
+
+def get_export_mode() -> str:
+    print("\n" + "=" * 72)
+    print("EXPORT MODE")
+    print("=" * 72)
+
+    print("\n1. Standard multichannel TIFF")
+    print("2. Original TIFF binary template")
+    print("0. Cancel export")
+
+    while True:
+        choice = input(
+            "\nSelect export mode: "
+        ).strip()
+
+        if choice in {"0", "1", "2"}:
+            return choice
+
+        print("[ERROR] Invalid export mode.")
+
+
+def print_reference_summary(
+    report: dict[str, Any],
+) -> None:
+    header = report["reference_header"]
+    metadata = report["reference_metadata"]
+    ifd = report["reference_ifd"]
+
+    print("\n" + "=" * 72)
+    print("HOH ASSET TOOLS - REFERENCE TIFF")
+    print("=" * 72)
+
+    print(f"Reference:          {report['reference']}")
+    print(f"Shape:              {metadata['shape']}")
+    print(f"Data type:          {metadata['dtype']}")
+    print(f"Channels:           {metadata['samples_per_pixel']}")
+    print(f"Byte order:         {header['byte_order']}")
+    print(f"Magic number:       {header['magic_number']}")
+    print(f"First IFD offset:   {header['first_ifd_offset']}")
+    print(f"IFD entries:        {ifd['entry_count']}")
+    print(f"Next IFD offset:    {ifd['next_ifd_offset']}")
+    print(f"Next IFD status:    {ifd['next_ifd_status']}")
+    print(f"Description:        {metadata['description']}")
+
+
+def print_binary_layout(
+    layout: dict[str, Any],
+) -> None:
+    print("\nBINARY LAYOUT")
+
+    print(f"File size:          {layout['file_size_bytes']} bytes")
+    print(f"Header size:        {layout['header_size']} bytes")
+    print(f"Strip count:        {layout['strip_count']}")
+    print(f"Pixel offset:       {layout['pixel_offset']}")
+    print(f"Pixel end offset:   {layout['pixel_end_offset']}")
+    print(f"Pixel byte count:   {layout['pixel_byte_count']}")
+    print(f"Prefix size:        {layout['prefix_size']}")
+    print(f"Suffix size:        {layout['suffix_size']}")
+    print(f"Structural bytes:   {layout['structural_bytes']}")
+
+
+def print_template_export_summary(
+    report: dict[str, Any],
+) -> None:
+    verification = report["verification"]
+
+    binary = verification["binary_comparison"]
+    payload = verification["payload_comparison"]
+    structure = verification["structure_verification"]
+
+    print_reference_summary(report)
+
+    print_binary_layout(
+        report["binary_layout"]
+    )
+
+    print("\n" + "=" * 72)
+    print("HOH ASSET TOOLS - BINARY TEMPLATE EXPORT")
+    print("=" * 72)
+
+    print(f"Output file:        {report['destination']}")
+    print(f"Output size:        {binary['reconstructed_size']} bytes")
+
+    print("\nSTRUCTURE VERIFICATION")
+
+    print(f"Prefix preserved:   {structure['prefix_matches']}")
+    print(f"Suffix preserved:   {structure['suffix_matches']}")
+    print(f"File size matches:  {structure['size_matches']}")
+    print(f"Metadata matches:   {verification['metadata_matches']}")
+    print(f"Structure preserved:{structure['structure_preserved']}")
+    print(f"Reference unchanged:{report['reference_unchanged']}")
+
+    print("\nPIXEL VERIFICATION")
+
+    print(f"Shape matches:      {verification['shape_matches']}")
+    print(f"Data type matches:  {verification['dtype_matches']}")
+    print(f"Pixels match input: {verification['pixels_match']}")
+    print(f"Payload matches:    {verification['payload_matches_input']}")
+    print(f"Differing samples:  {verification['differing_samples']}")
+    print(f"Differing pixels:   {verification['differing_pixels']}")
+
+    print("\nBINARY COMPARISON WITH REFERENCE")
+
+    print(f"Binary identical:   {binary['binary_identical']}")
+    print(f"Differing bytes:    {binary['differing_bytes']}")
+    print(f"Original payload:   {payload['binary_identical']}")
+
+    print("\nSHA-256 VERIFICATION")
+
+    print(
+        f"Reference file:     "
+        f"{binary['original_sha256']}"
+    )
+
+    print(
+        f"Reconstructed file: "
+        f"{binary['reconstructed_sha256']}"
+    )
+
+    print(
+        f"Input pixels:       "
+        f"{verification['input_pixel_sha256']}"
+    )
+
+    print(
+        f"Exported pixels:    "
+        f"{verification['exported_pixel_sha256']}"
+    )
+
+    print(
+        f"File hash matches:  "
+        f"{binary['checksum_matches']}"
+    )
+
+    status = "PASS" if report["verified"] else "FAIL"
+
+    print(f"\nOverall template export status: {status}")
+
+
+
 def main() -> None:
     print("=" * 72)
     print("HOH ASSET TOOLS - TEXTURE BUILDER")
@@ -934,7 +2074,9 @@ def main() -> None:
     print("3. Build from NumPy array")
     print("0. Exit")
 
-    choice = input("\nSelect build mode: ").strip()
+    choice = input(
+        "\nSelect build mode: "
+    ).strip()
 
     if choice == "0":
         return
@@ -1018,13 +2160,17 @@ def main() -> None:
 
         print_build_summary(report)
 
-        if report["validation"]["overall_status"] == "FAIL":
+        validation_status = report["validation"][
+            "overall_status"
+        ]
+
+        if validation_status == "FAIL":
             print("\n[ERROR] Texture validation failed.")
             return
 
         print("\nTexture array successfully reconstructed.")
 
-        if report["validation"]["overall_status"] == "WARNING":
+        if validation_status == "WARNING":
             proceed = input(
                 "\nContinue export despite warnings? [y/n]: "
             ).strip().lower()
@@ -1033,33 +2179,73 @@ def main() -> None:
                 print("\nExport cancelled.")
                 return
 
+        export_mode = get_export_mode()
+
+        if export_mode == "0":
+            print("\nExport cancelled.")
+            return
+
+        reference: Path | None = None
+
+        if export_mode == "2":
+            reference = get_reference_file()
+
         destination = get_output_file(class_name)
+
+        if reference is not None:
+            validate_source_destination(
+                reference,
+                destination,
+            )
 
         overwrite = False
 
         if destination.exists():
-            choice = input(
+            overwrite_choice = input(
                 "\nOutput file already exists. Overwrite? [y/n]: "
             ).strip().lower()
 
-            if choice not in {"y", "yes"}:
+            if overwrite_choice not in {"y", "yes"}:
                 print("\nExport cancelled.")
                 return
 
             overwrite = True
 
-        verification = write_texture(
-            texture,
-            destination,
-            overwrite=overwrite,
-        )
+        if reference is None:
+            verification = write_texture(
+                texture,
+                destination,
+                overwrite=overwrite,
+            )
 
-        print_export_summary(verification)
+            print_export_summary(verification)
+
+        else:
+            template_report = write_template_texture(
+                texture,
+                reference,
+                destination,
+                overwrite=overwrite,
+            )
+
+            print_template_export_summary(
+                template_report
+            )
 
         print("\nTIFF texture successfully exported.")
 
-    except (OSError, ValueError, TypeError) as error:
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        struct.error,
+    ) as error:
         print(f"\n[ERROR] Build failed: {error}")
+
+
+if __name__ == "__main__":
+    main()
+
 
 
 if __name__ == "__main__":
