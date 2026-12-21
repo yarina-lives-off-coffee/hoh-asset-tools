@@ -17,36 +17,16 @@ EXPECTED_WIDTH = 256
 EXPECTED_HEIGHT = 256
 
 CLASS_MATERIALS: dict[str, tuple[str, ...]] = {
-    "gladiator": (
-        "skin", "hair", "leather", "metal", "cloth", "metal"
-    ),
-    "paladin": (
-        "skin", "hair", "metal", "metal", "metal", "metal"
-    ),
-    "priest": (
-        "skin", "hair", "cloth", "cloth", "cloth", "wood"
-    ),
-    "ranger": (
-        "skin", "hair", "cloth", "cloth", "leather", "wood"
-    ),
-    "sorcerer": (
-        "skin", "hair", "cloth", "cloth", "cloth"
-    ),
-    "thief": (
-        "skin", "hair", "cloth", "cloth", "leather", "leather"
-    ),
-    "warlock": (
-        "skin", "hair", "metal", "cloth", "wood"
-    ),
-    "witch_hunter": (
-        "skin", "hair", "leather", "leather", "metal", "metal"
-    ),
-    "wizard": (
-        "skin", "hair", "cloth", "cloth", "wood"
-    ),
-    "fae": (
-        "skin", "hair", "cloth", "cloth", "metal", "wood"
-    ),
+    "gladiator": ("skin", "hair", "leather", "metal", "cloth", "metal"),
+    "paladin": ("skin", "hair", "metal", "metal", "metal", "metal"),
+    "priest": ("skin", "hair", "cloth", "cloth", "cloth", "wood"),
+    "ranger": ("skin", "hair", "cloth", "cloth", "leather", "wood"),
+    "sorcerer": ("skin", "hair", "cloth", "cloth", "cloth"),
+    "thief": ("skin", "hair", "cloth", "cloth", "leather", "leather"),
+    "warlock": ("skin", "hair", "metal", "cloth", "wood"),
+    "witch_hunter": ("skin", "hair", "leather", "leather", "metal", "metal"),
+    "wizard": ("skin", "hair", "cloth", "cloth", "wood"),
+    "fae": ("skin", "hair", "cloth", "cloth", "metal", "wood"),
 }
 
 RGBA_NAMES = ("red", "green", "blue", "alpha")
@@ -56,12 +36,7 @@ def get_source_file() -> Path:
     source: Path | None = None
 
     while source is None:
-        user_input = (
-            input("\nEnter TIFF source file path: ")
-            .strip()
-            .strip('"')
-            .strip("'")
-        )
+        user_input = input("\nEnter TIFF source file path: ").strip().strip('"').strip("'")
 
         if not user_input:
             print("[ERROR] File path cannot be empty.")
@@ -111,22 +86,15 @@ def normalize_texture(
         raise ValueError(f"Unsupported TIFF axes: {axes}")
 
     if normalized.ndim != 3:
-        raise ValueError(
-            f"Unsupported texture shape: {normalized.shape}"
-        )
+        raise ValueError(f"Unsupported texture shape: {normalized.shape}")
 
     if normalized.dtype != np.uint8:
-        raise ValueError(
-            f"Unsupported texture data type: {normalized.dtype}"
-        )
+        raise ValueError(f"Unsupported texture data type: {normalized.dtype}")
 
     if normalized.shape[2] < RGBA_CHANNELS:
-        raise ValueError(
-            "Expected at least four RGBA channels."
-        )
+        raise ValueError("Expected at least four RGBA channels.")
 
     return normalized
-
 
 
 def read_texture(
@@ -136,9 +104,7 @@ def read_texture(
         page = tif.pages[0]
 
         if not isinstance(page, tifffile.TiffPage):
-            raise TypeError(
-                "Expected a TIFF page, received a TIFF frame."
-            )
+            raise TypeError("Expected a TIFF page, received a TIFF frame.")
 
         raw_texture = page.asarray()
 
@@ -153,19 +119,10 @@ def read_texture(
             "dtype": str(page.dtype),
             "samples_per_pixel": int(page.samplesperpixel),
             "bits_per_sample": page.bitspersample,
-            "compression": tifffile.COMPRESSION(
-                page.compression
-            ).name,
-            "photometric_interpretation": tifffile.PHOTOMETRIC(
-                page.photometric
-            ).name,
-            "planar_configuration": tifffile.PLANARCONFIG(
-                page.planarconfig
-            ).name,
-            "extra_samples": [
-                tifffile.EXTRASAMPLE(sample).name
-                for sample in page.extrasamples
-            ],
+            "compression": tifffile.COMPRESSION(page.compression).name,
+            "photometric_interpretation": tifffile.PHOTOMETRIC(page.photometric).name,
+            "planar_configuration": tifffile.PLANARCONFIG(page.planarconfig).name,
+            "extra_samples": [tifffile.EXTRASAMPLE(sample).name for sample in page.extrasamples],
             "rows_per_strip": page.rowsperstrip,
             "data_offsets": list(page.dataoffsets),
             "data_byte_counts": list(page.databytecounts),
@@ -183,12 +140,9 @@ def read_texture(
     metadata["normalized_axes"] = "YXS"
     metadata["raw_size_bytes"] = int(texture.nbytes)
     metadata["channel_count"] = int(texture.shape[2])
-    metadata["material_mask_count"] = int(
-        texture.shape[2] - RGBA_CHANNELS
-    )
+    metadata["material_mask_count"] = int(texture.shape[2] - RGBA_CHANNELS)
 
     return texture, metadata
-
 
 
 def get_material_mapping(
@@ -199,24 +153,22 @@ def get_material_mapping(
 
     actual_count = channel_count - RGBA_CHANNELS
 
-    expected_count = (
-        len(materials) if materials is not None else None
-    )
+    expected_count = len(materials) if materials is not None else None
 
     mapping = []
 
     for index in range(actual_count):
         category = (
-            materials[index]
-            if materials is not None and index < len(materials)
-            else "unknown"
+            materials[index] if materials is not None and index < len(materials) else "unknown"
         )
 
-        mapping.append({
-            "channel": index + RGBA_CHANNELS,
-            "material_slot": index,
-            "category": category,
-        })
+        mapping.append(
+            {
+                "channel": index + RGBA_CHANNELS,
+                "material_slot": index,
+                "category": category,
+            }
+        )
 
     return {
         "class_name": class_name,
@@ -231,14 +183,10 @@ def get_material_mapping(
         "expected_material_count": expected_count,
         "actual_material_count": actual_count,
         "expected_channel_count": (
-            RGBA_CHANNELS + expected_count
-            if expected_count is not None
-            else None
+            RGBA_CHANNELS + expected_count if expected_count is not None else None
         ),
         "channel_count_matches": (
-            expected_count == actual_count
-            if expected_count is not None
-            else None
+            expected_count == actual_count if expected_count is not None else None
         ),
         "materials": mapping,
     }
@@ -280,9 +228,7 @@ def analyze_channel(
             int(channel.size),
         ),
         "is_empty": nonzero_pixels == 0,
-        "is_binary": bool(
-            np.all((values == 0) | (values == 255))
-        ),
+        "is_binary": bool(np.all((values == 0) | (values == 255))),
     }
 
 
@@ -291,10 +237,7 @@ def analyze_channels(
     material_mapping: dict[str, Any],
 ) -> list[dict[str, Any]]:
     material_names = {
-        material["channel"]: (
-            f"material_{material['material_slot']}"
-            f"_{material['category']}"
-        )
+        material["channel"]: (f"material_{material['material_slot']}_{material['category']}")
         for material in material_mapping["materials"]
     }
 
@@ -332,9 +275,7 @@ def analyze_alpha(
 
     opaque = int(np.count_nonzero(alpha == 255))
 
-    semi_transparent = int(
-        np.count_nonzero((alpha > 0) & (alpha < 255))
-    )
+    semi_transparent = int(np.count_nonzero((alpha > 0) & (alpha < 255)))
 
     visible = opaque + semi_transparent
 
@@ -380,10 +321,7 @@ def analyze_material_masks(
 
     transparent = alpha == 0
 
-    grayscale = (
-        (rgb[:, :, 0] == rgb[:, :, 1])
-        & (rgb[:, :, 1] == rgb[:, :, 2])
-    )
+    grayscale = (rgb[:, :, 0] == rgb[:, :, 1]) & (rgb[:, :, 1] == rgb[:, :, 2])
 
     mask_count = np.count_nonzero(
         active_masks,
@@ -402,17 +340,11 @@ def analyze_material_masks(
 
     visible_pixels = int(np.count_nonzero(visible))
 
-    covered_visible_pixels = int(
-        np.count_nonzero(visible_mask)
-    )
+    covered_visible_pixels = int(np.count_nonzero(visible_mask))
 
-    total_masked_pixels = int(
-        np.count_nonzero(combined_mask)
-    )
+    total_masked_pixels = int(np.count_nonzero(combined_mask))
 
-    unmasked_visible_pixels = int(
-        np.count_nonzero(visible & ~combined_mask)
-    )
+    unmasked_visible_pixels = int(np.count_nonzero(visible & ~combined_mask))
 
     material_results = []
 
@@ -427,91 +359,74 @@ def analyze_material_masks(
 
         active_pixels = int(np.count_nonzero(active))
 
-        covered_pixels = int(
-            np.count_nonzero(active & visible)
-        )
+        covered_pixels = int(np.count_nonzero(active & visible))
 
-        outside_pixels = int(
-            np.count_nonzero(active & transparent)
-        )
+        outside_pixels = int(np.count_nonzero(active & transparent))
 
-        non_grayscale_pixels = int(
-            np.count_nonzero(active & ~grayscale)
-        )
+        non_grayscale_pixels = int(np.count_nonzero(active & ~grayscale))
 
-        overlapping_pixels = int(
-            np.count_nonzero(active & overlap_mask)
-        )
+        overlapping_pixels = int(np.count_nonzero(active & overlap_mask))
 
-        non_binary_pixels = int(
-            np.count_nonzero(
-                (channel != 0) & (channel != 255)
-            )
-        )
+        non_binary_pixels = int(np.count_nonzero((channel != 0) & (channel != 255)))
 
         shade_values, shade_counts = np.unique(
             rgb[:, :, 0][active & grayscale & visible],
             return_counts=True,
         )
 
-        material_results.append({
-            "channel": channel_index,
-            "material_slot": slot,
-            "category": material["category"],
-            "active_pixels": active_pixels,
-            "covered_visible_pixels": covered_pixels,
-            "outside_alpha_pixels": outside_pixels,
-            "non_grayscale_pixels": non_grayscale_pixels,
-            "overlapping_pixels": overlapping_pixels,
-            "non_binary_pixels": non_binary_pixels,
-            "is_empty": active_pixels == 0,
-            "is_binary": non_binary_pixels == 0,
-            "visible_coverage_percentage": calculate_percentage(
-                covered_pixels,
-                visible_pixels,
-            ),
-            "grayscale_distribution": {
-                str(int(value)): int(count)
-                for value, count in zip(
-                    shade_values,
-                    shade_counts,
-                    strict=True,
-                )
-            },
-        })
+        material_results.append(
+            {
+                "channel": channel_index,
+                "material_slot": slot,
+                "category": material["category"],
+                "active_pixels": active_pixels,
+                "covered_visible_pixels": covered_pixels,
+                "outside_alpha_pixels": outside_pixels,
+                "non_grayscale_pixels": non_grayscale_pixels,
+                "overlapping_pixels": overlapping_pixels,
+                "non_binary_pixels": non_binary_pixels,
+                "is_empty": active_pixels == 0,
+                "is_binary": non_binary_pixels == 0,
+                "visible_coverage_percentage": calculate_percentage(
+                    covered_pixels,
+                    visible_pixels,
+                ),
+                "grayscale_distribution": {
+                    str(int(value)): int(count)
+                    for value, count in zip(
+                        shade_values,
+                        shade_counts,
+                        strict=True,
+                    )
+                },
+            }
+        )
 
     overlap_pairs = []
 
     for first in range(masks.shape[2]):
         for second in range(first + 1, masks.shape[2]):
             shared_pixels = int(
-                np.count_nonzero(
-                    active_masks[:, :, first]
-                    & active_masks[:, :, second]
-                )
+                np.count_nonzero(active_masks[:, :, first] & active_masks[:, :, second])
             )
 
             if shared_pixels > 0:
-                overlap_pairs.append({
-                    "first_channel": first + RGBA_CHANNELS,
-                    "second_channel": second + RGBA_CHANNELS,
-                    "overlapping_pixels": shared_pixels,
-                })
+                overlap_pairs.append(
+                    {
+                        "first_channel": first + RGBA_CHANNELS,
+                        "second_channel": second + RGBA_CHANNELS,
+                        "overlapping_pixels": shared_pixels,
+                    }
+                )
 
     return {
         "material_mask_count": int(masks.shape[2]),
         "total_masked_pixels": total_masked_pixels,
         "covered_visible_pixels": covered_visible_pixels,
         "unmasked_visible_pixels": unmasked_visible_pixels,
-        "overlapping_pixels": int(
-            np.count_nonzero(overlap_mask)
-        ),
-        "outside_alpha_pixels": int(
-            np.count_nonzero(outside_alpha)
-        ),
-        "non_grayscale_pixels": int(
-            np.count_nonzero(non_grayscale_mask)
-        ),
+        "overlapping_pixels": int(np.count_nonzero(overlap_mask)),
+        "outside_alpha_pixels": int(np.count_nonzero(outside_alpha)),
+        "non_grayscale_pixels": int(np.count_nonzero(non_grayscale_mask)),
         "maximum_masks_per_pixel": int(mask_count.max()),
         "visible_coverage_percentage": calculate_percentage(
             covered_visible_pixels,
@@ -522,14 +437,10 @@ def analyze_material_masks(
             int(alpha.size),
         ),
         "empty_mask_channels": [
-            material["channel"]
-            for material in material_results
-            if material["is_empty"]
+            material["channel"] for material in material_results if material["is_empty"]
         ],
         "non_binary_mask_channels": [
-            material["channel"]
-            for material in material_results
-            if not material["is_binary"]
+            material["channel"] for material in material_results if not material["is_binary"]
         ],
         "overlap_pairs": overlap_pairs,
         "materials": material_results,
@@ -556,10 +467,7 @@ def validate_texture(
 ) -> dict[str, Any]:
     diagnostics = []
 
-    dimensions_match = (
-        metadata["width"] == EXPECTED_WIDTH
-        and metadata["height"] == EXPECTED_HEIGHT
-    )
+    dimensions_match = metadata["width"] == EXPECTED_WIDTH and metadata["height"] == EXPECTED_HEIGHT
 
     diagnostics.append(
         create_diagnostic(
@@ -581,9 +489,7 @@ def validate_texture(
         )
     )
 
-    rgb_format = (
-        metadata["photometric_interpretation"] == "RGB"
-    )
+    rgb_format = metadata["photometric_interpretation"] == "RGB"
 
     diagnostics.append(
         create_diagnostic(
@@ -598,8 +504,7 @@ def validate_texture(
     )
 
     unassociated_alpha = (
-        bool(metadata["extra_samples"])
-        and metadata["extra_samples"][0] == "UNASSALPHA"
+        bool(metadata["extra_samples"]) and metadata["extra_samples"][0] == "UNASSALPHA"
     )
 
     diagnostics.append(
@@ -628,9 +533,7 @@ def validate_texture(
         )
     )
 
-    contiguous = (
-        metadata["planar_configuration"] == "CONTIG"
-    )
+    contiguous = metadata["planar_configuration"] == "CONTIG"
 
     diagnostics.append(
         create_diagnostic(
@@ -766,19 +669,12 @@ def validate_texture(
     )
 
     summary = {
-        status: sum(
-            diagnostic["status"] == status
-            for diagnostic in diagnostics
-        )
+        status: sum(diagnostic["status"] == status for diagnostic in diagnostics)
         for status in ("PASS", "WARNING", "FAIL")
     }
 
     overall_status = (
-        "FAIL"
-        if summary["FAIL"] > 0
-        else "WARNING"
-        if summary["WARNING"] > 0
-        else "PASS"
+        "FAIL" if summary["FAIL"] > 0 else "WARNING" if summary["WARNING"] > 0 else "PASS"
     )
 
     return {
@@ -839,9 +735,7 @@ def save_report(
         exist_ok=True,
     )
 
-    destination = (
-        OUTPUT_DIR / f"{source.stem}_inspection.json"
-    )
+    destination = OUTPUT_DIR / f"{source.stem}_inspection.json"
 
     with destination.open(
         "w",
@@ -880,14 +774,8 @@ def print_report(report: dict[str, Any]) -> None:
 
     print(f"Class: {mapping['class_name']}")
     print(f"Mapping source: {mapping['mapping_source']}")
-    print(
-        f"Expected materials: "
-        f"{mapping['expected_material_count']}"
-    )
-    print(
-        f"Actual materials: "
-        f"{mapping['actual_material_count']}"
-    )
+    print(f"Expected materials: {mapping['expected_material_count']}")
+    print(f"Actual materials: {mapping['actual_material_count']}")
 
     for material in mapping["materials"]:
         print(
@@ -899,30 +787,15 @@ def print_report(report: dict[str, Any]) -> None:
     print_section("CHANNEL STATISTICS")
 
     for channel in report["channels"]:
-        print(
-            f"\nChannel {channel['index']} "
-            f"- {channel['name']}"
-        )
+        print(f"\nChannel {channel['index']} - {channel['name']}")
 
         print(f"  Minimum:       {channel['minimum']}")
         print(f"  Maximum:       {channel['maximum']}")
         print(f"  Mean:          {channel['mean']}")
-        print(
-            f"  Std deviation: "
-            f"{channel['standard_deviation']}"
-        )
-        print(
-            f"  Unique values: "
-            f"{channel['unique_value_count']}"
-        )
-        print(
-            f"  Nonzero pixels: "
-            f"{channel['nonzero_pixels']}"
-        )
-        print(
-            f"  Nonzero coverage: "
-            f"{channel['nonzero_percentage']:.2f}%"
-        )
+        print(f"  Std deviation: {channel['standard_deviation']}")
+        print(f"  Unique values: {channel['unique_value_count']}")
+        print(f"  Nonzero pixels: {channel['nonzero_pixels']}")
+        print(f"  Nonzero coverage: {channel['nonzero_percentage']:.2f}%")
         print(f"  Binary:        {channel['is_binary']}")
         print(f"  Empty:         {channel['is_empty']}")
 
@@ -943,10 +816,7 @@ def print_report(report: dict[str, Any]) -> None:
     print_section("INDIVIDUAL MATERIAL MASKS")
 
     for material in masks["materials"]:
-        print(
-            f"\nChannel {material['channel']} "
-            f"- {material['category']}"
-        )
+        print(f"\nChannel {material['channel']} - {material['category']}")
 
         for key, value in material.items():
             if key not in {"channel", "category"}:
@@ -968,21 +838,14 @@ def print_report(report: dict[str, Any]) -> None:
     print_section("VALIDATION RESULTS")
 
     for diagnostic in validation["diagnostics"]:
-        print(
-            f"[{diagnostic['status']}] "
-            f"{diagnostic['name']}: "
-            f"{diagnostic['message']}"
-        )
+        print(f"[{diagnostic['status']}] {diagnostic['name']}: {diagnostic['message']}")
 
     print_section("VALIDATION SUMMARY")
 
     for status, count in validation["summary"].items():
         print(f"{status:10}: {count}")
 
-    print(
-        f"\nOverall status: "
-        f"{validation['overall_status']}"
-    )
+    print(f"\nOverall status: {validation['overall_status']}")
 
 
 def main() -> None:
@@ -1008,11 +871,7 @@ def main() -> None:
         except (OSError, ValueError, TypeError) as error:
             print(f"\n[ERROR] Inspection failed: {error}")
 
-        choice = (
-            input("\nInspect another TIFF file? [y/n]: ")
-            .strip()
-            .lower()
-        )
+        choice = input("\nInspect another TIFF file? [y/n]: ").strip().lower()
 
         if choice not in {"y", "yes"}:
             break

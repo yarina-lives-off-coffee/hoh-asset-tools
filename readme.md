@@ -1,6 +1,6 @@
 # HoH asset tools
 
-a python-based game asset reverse engineering, analysis, and texture reconstruction toolkit developed for heroes of hammerwatch, an action roguelite developed by crackshell.
+a python-based game asset reverse engineering, binary archive reconstruction, and texture processing toolkit developed for heroes of hammerwatch, an action roguelite developed by crackshell.
 
 the project focuses on reverse engineering proprietary game asset structures, analyzing multichannel tiff textures, extracting graphical and material data, and developing a custom asset processing pipeline for game modding and character sprite creation.
 
@@ -14,7 +14,29 @@ this toolkit bridges the gap between standard graphics applications and the game
 
 the project supports both texture extraction and reconstruction, enabling the development of a complete asset modification pipeline.
 
+the toolkit also implements an independent reader and writer for the reverse-engineered crackshell HWRR v3 archive format, including resources omitted by the official packager during extraction.
+
 ## current features
+
+### binary archive inspection and reconstruction
+
+- HWRR v3 header inspection, hexadecimal dumps, resource reference and signature searches
+- binary resource parsing and raw LZ4 block decompression
+- extraction of ordinary resources, packed PNG textures and multichannel TIFF textures
+- preservation of original metadata, resource order, compressed blocks and decoded payloads
+- JSON manifest generation with SHA-256 integrity information
+- lossless archive reconstruction and selective repacking of existing edited resources
+- reuse of original compressed blocks for unchanged resources
+- output overwrite protection
+
+### packed texture codec and validation
+
+- conversion between packed four-byte pixels and RGBA with material masks
+- packed texture payload serialization and deserialization
+- validation of uint8 data, material indices, binary masks, mask overlap and grayscale material pixels
+- TIFF import, export and pixel-level round-trip checks
+- standalone read-only texture validator with strict and reference comparison modes
+
 
 ### texture extraction and analysis
 
@@ -60,6 +82,29 @@ the project supports both texture extraction and reconstruction, enabling the de
 - atomic file writing
 - overwrite protection
 - structured error handling
+
+## archive processing pipeline
+
+```text
+original HWRR v3 archive (.bin)
+        |
+        v
+bin_unpacker.py -- parse and decompress
+        |
+        +-- editable resources (.tif, .png, .unit, .sval, ...)
+        +-- _hwrr/ (manifest, metadata, stored blocks, payloads)
+        |
+        v
+optional asset modification and texture validation
+        |
+        v
+bin_repacker.py -- lossless or modified mode
+        |
+        v
+reconstructed HWRR archive (.bin)
+```
+
+`texture_codec.py` provides shared packed texture conversion and validation for the archive tools.
 
 ## texture processing pipeline
 
@@ -117,9 +162,28 @@ all three reconstruction modes successfully reproduced the original texture data
 
 original binary template reconstruction also produced files identical to the original wizard texture at the binary level.
 
+### HWRR archive validation
+
+lossless reconstruction and modified mode without edits were validated locally using modded sprites.
+
+| property | result |
+|---|---|
+| archive version | HWRR v3 |
+| resources | 97 |
+| original archive size | 364,331 bytes |
+| reconstructed archive size | 364,331 bytes |
+| lossless mode | SHA-256 match |
+| modified mode without edits | SHA-256 match |
+| packed multichannel texture round-trip | 7/7 tested payloads identical |
+
+modified TIFF, PNG and language resources were also tested through a repack/unpack round-trip during development. these checks establish data reconstruction, not acceptance of edited archives by the game engine.
+
 ## technologies
 
-- python
+- python 3.11+
+- LZ4
+- struct and argparse
+- setuptools / pyproject.toml
 - numpy
 - pillow
 - tifffile
@@ -134,6 +198,9 @@ original binary template reconstruction also produced files identical to the ori
 - multichannel texture analysis
 - binary file structure analysis
 - binary payload manipulation
+- binary serialization and deserialization
+- block compression and decompression
+- manifest-based resource reconstruction
 - lossless texture reconstruction
 - material mask processing
 - multidimensional array manipulation
@@ -169,10 +236,69 @@ activate the virtual environment on windows:
 install the required dependencies:
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install .
 ```
 
+for development, install the optional development dependencies in editable mode:
+
+```bash
+python -m pip install -e ".[dev]"
+```
+
+all dependencies are managed through `pyproject.toml`.
+
+## project components
+
+| module | responsibility |
+|---|---|
+| `bin_inspector.py` | binary inspection and resource reference discovery |
+| `bin_unpacker.py` | HWRR archive parsing and extraction |
+| `bin_repacker.py` | HWRR archive reconstruction and selective repacking |
+| `texture_codec.py` | shared packed texture encoding, decoding and validation |
+| `extract_channels.py` | interactive TIFF channel extraction and analysis |
+| `build_texture.py` | interactive multichannel texture reconstruction |
+| `validate_texture.py` | standalone texture compatibility checks |
+
 ## usage
+
+### archive inspection
+
+```bash
+python bin_inspector.py "path/to/mod.bin"
+python bin_inspector.py "path/to/mod.bin" --search ".tif" --header-size 256
+```
+
+### archive extraction
+
+```bash
+python bin_unpacker.py "path/to/mod.bin" "output/mod_extracted"
+```
+
+use a new destination directory. keep the generated `_hwrr/` directory intact: its manifest, metadata and original resource blocks are required for repacking.
+
+### archive reconstruction
+
+```bash
+python bin_repacker.py "output/mod_extracted" "output/mod_lossless.bin" --mode lossless
+```
+
+lossless mode reconstructs the original archive without applying edits. to apply changes to supported existing extracted resources, use:
+
+```bash
+python bin_repacker.py "output/mod_extracted" "output/mod_modified.bin" --mode modified
+```
+
+use a new output filename for each run. unchanged resources retain their original stored bytes. do not edit the preserved `_hwrr/` data.
+
+### texture validation
+
+```bash
+python validate_texture.py "output/mod_extracted/players/necromancer.tif" --strict
+python validate_texture.py "path/to/custom.tif" --reference "path/to/reference.tif"
+```
+
+strict mode rejects pixel differences after an editable texture round-trip. reference mode compares texture dimensions and channel count. validation is read-only and does not guarantee in-game compatibility.
+
 
 ### texture extraction
 
@@ -228,14 +354,19 @@ the exported texture undergoes structural verification, pixel data validation, a
 static code analysis is performed using ruff.
 
 ```bash
-python -m pip install ruff
 python -m ruff check .
+python -m ruff format --check .
 ```
 
 texture reconstruction is additionally evaluated through pixel-level comparisons, structural validation, binary comparisons, and sha-256 integrity verification.
 
 ## current limitations
 
+- archive support is currently limited to the investigated HWRR v3 layout
+- adding or removing archive resources, editing archive metadata and building archives from scratch are not implemented
+- modified archive textures must retain their original dimensions and material count
+- packed texture encoding may quantize alpha or normalize unused channel data; arbitrary textures are not guaranteed lossless
+- unknown header fields are preserved rather than regenerated
 - only the first page of a tiff file is processed
 - only 8-bit unsigned integer textures are currently supported
 - the rendering semantics of individual material masks are still under investigation
@@ -257,7 +388,14 @@ texture reconstruction is additionally evaluated through pixel-level comparisons
 - [x] pixel-perfect reconstruction validation
 - [x] byte-for-byte reconstruction validation
 - [x] sha-256 integrity verification
-- [ ] modified texture payload validation
+- [x] HWRR v3 binary inspection and extraction
+- [x] raw LZ4 block compression and decompression
+- [x] lossless archive reconstruction with SHA-256 verification
+- [x] packed texture codec and standalone validation
+- [x] selective resource repacking and development round-trip checks
+- [ ] local and in-game validation of edited archives
+- [ ] resource addition, removal and metadata serialization
+- [ ] archive creation from scratch
 - [ ] additional character texture layout validation
 - [ ] automated regression testing
 - [ ] material mask rendering behavior analysis
@@ -265,7 +403,7 @@ texture reconstruction is additionally evaluated through pixel-level comparisons
 - [ ] sprite sheet layout and animation analysis
 - [ ] custom sprite sheet generation
 - [ ] custom weapon and skill asset creation
-- [ ] game asset packaging and mod integration
+- [ ] custom mod integration and multiplayer validation
 - [ ] custom character class development
 
 ## long-term objectives

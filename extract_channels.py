@@ -12,9 +12,7 @@ def get_source_file() -> Path:
     source: Path | None = None
 
     while source is None:
-        user_input = input(
-            "\nEnter TIFF source file path: "
-        ).strip().strip('"').strip("'")
+        user_input = input("\nEnter TIFF source file path: ").strip().strip('"').strip("'")
 
         if not user_input:
             print("[ERROR] File path cannot be empty.")
@@ -59,14 +57,10 @@ def extract_channels(source: Path) -> None:
         raise ValueError(f"Unsupported TIFF axes: {axes}")
 
     if texture.ndim != 3:
-        raise ValueError(
-            f"Unsupported texture shape: {texture.shape}"
-        )
+        raise ValueError(f"Unsupported texture shape: {texture.shape}")
 
     if texture.dtype != np.uint8:
-        raise ValueError(
-            f"Unsupported data type: {texture.dtype}"
-        )
+        raise ValueError(f"Unsupported data type: {texture.dtype}")
 
     height, width, channels = texture.shape
 
@@ -107,14 +101,10 @@ def extract_channels(source: Path) -> None:
         print(f"Saved: {filename.name}")
 
     if channels >= 3:
-        Image.fromarray(
-            texture[:, :, :3].copy()
-        ).save(output / f"{source.stem}_rgb.png")
+        Image.fromarray(texture[:, :, :3].copy()).save(output / f"{source.stem}_rgb.png")
 
     if channels >= 4:
-        Image.fromarray(
-            texture[:, :, :4].copy()
-        ).save(output / f"{source.stem}_rgba.png")
+        Image.fromarray(texture[:, :, :4].copy()).save(output / f"{source.stem}_rgba.png")
 
     np.save(
         output / f"{source.stem}_raw.npy",
@@ -141,9 +131,7 @@ def main() -> None:
         except (OSError, ValueError, tifffile.TiffFileError) as error:
             print(f"\n[ERROR] Extraction failed: {error}")
 
-        choice = input(
-            "\nInspect another TIFF file? [y/n]: "
-        ).strip().lower()
+        choice = input("\nInspect another TIFF file? [y/n]: ").strip().lower()
 
         if choice not in {"y", "yes"}:
             break

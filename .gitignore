@@ -1,31 +1,29 @@
-# virtual environments
+# Python
+__pycache__/
+*.py[cod]
 .venv/
-venv/
 
-# ide
+# IDE
 .idea/
 .vscode/
 
-# python cache
-__pycache__/
-*.py[cod]
+# Python packaging artifacts
+*.egg-info/
+build/
+dist/
 
-# testing and linting
+# Python testing and linting
 .pytest_cache/
 .ruff_cache/
 .coverage
 htmlcov/
 
-# generated assets
+# Generated assets
 output/
-output-file/
-*.tif
-*.tiff
-*.npy
+_hwrr/
 
-# local configuration
-.env
+# Game archives
+*.bin
 
-# operating system
-Thumbs.db
-.DS_Store
+# Temporary reverse engineering files
+scratch/
